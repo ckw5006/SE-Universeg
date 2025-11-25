@@ -1,0 +1,77 @@
+import os
+import pathlib
+from dataclasses import dataclass
+from typing import Literal, Optional
+
+import numpy as np
+import torch
+from PIL import Image
+from torch.utils.data import Dataset
+
+def process_img(path: pathlib.Path):
+    img = Image.open(path)
+    img = img.convert("L")
+    img = np.array(img)
+    img = img.astype(np.float32) / 255.0  # Normalize to [0, 1]
+    return img
+
+def process_seg(path: pathlib.Path):
+    seg = Image.open(path)
+    seg = np.array(seg)
+    seg = seg.astype(np.float32)  # Convert to float32 for BCE loss compatibility
+    seg[seg != 1] = 0  # Ensure only 0 and 1 are present
+    return seg
+
+@dataclass
+@dataclass
+class MedicalDataset(Dataset):
+    split: Literal["support", "test"]
+    support_frac: float = 0.7
+    min_pixels: int = 100
+    data_dir: pathlib.Path = pathlib.Path("./split_training_data/wangxiang/val")
+    max_samples: int = 800
+
+    def __post_init__(self):
+        T = torch.from_numpy
+        self._data = []
+        img_files = sorted((self.data_dir / "imagesTr").glob("*.png"))
+
+        rng = np.random.default_rng(42)
+        rng.shuffle(img_files)
+
+        for img_file in img_files:
+            label_file = self.data_dir / "labelsTr" / img_file.name
+            if not label_file.exists():
+                continue
+
+            img = process_img(img_file)
+            seg = process_seg(label_file)
+
+            # ★ 保存文件名，方便调试／可视化
+            self._data.append((T(img)[None], T(seg)[None], img_file.stem))
+
+            if len(self._data) >= self.max_samples:
+                break
+
+        self._filter_data()
+        self._idxs = self._split_indexes()
+
+    def _filter_data(self):
+        filtered = []
+        for img, seg, name in self._data:          # ★ 三元组
+            if torch.sum(seg) >= self.min_pixels:
+                filtered.append((img, seg, name))
+        self._data = filtered
+
+    def _split_indexes(self):
+        rng = np.random.default_rng(42)
+        N = len(self._data)
+        p = rng.permutation(N)
+        i = int(np.floor(self.support_frac * N))
+        return {"support": p[:i], "test": p[i:]}[self.split]
+
+    def __len__(self):
+        return len(self._idxs)
+
+    def __getitem__(self, idx):
+        return self._data[self._idxs[idx]]         # 直接返回(img, seg, name)
